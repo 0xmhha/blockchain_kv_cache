@@ -6,7 +6,7 @@ A high-performance, multi-layered key-value cache system designed for blockchain
 
 This repository contains two main components:
 
-### 1. [kv-cache](./kv-cache/) - Main Cache System
+### 1. [kv-cache](./kv_cache/) - Main Cache System
 A production-ready blockchain state cache with:
 - **Three-layer architecture**: Local (transaction-level) → Global (block-level) → Database (persistent)
 - **Transaction isolation**: Per-transaction local caches that can be discarded on failure
@@ -14,7 +14,7 @@ A production-ready blockchain state cache with:
 - **Database separation**: Program address-based separation for scalability
 - **Transaction safety**: `tx_active` flag mechanism for crash recovery
 
-### 2. [sortedmap](./sortedmap/) - Range Query Engine
+### 2. [sorted-map](./sorted_map/) - Range Query Engine
 A thread-safe sorted map implementation for efficient range queries:
 - Prefix-based queries
 - Bidirectional sorting (ASC/DESC)
