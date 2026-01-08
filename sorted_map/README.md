@@ -1,4 +1,4 @@
-# SortedMap - Thread-Safe Sorted Map with Range Queries
+# Sorted-Map - Thread-Safe Sorted Map with Range Queries
 
 A thread-safe sorted map implementation based on SkipMap, designed for efficient range queries and prefix-based lookups.
 
