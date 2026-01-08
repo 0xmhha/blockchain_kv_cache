@@ -1,0 +1,12 @@
+[package]
+name = "kv-cache"
+version = "0.1.0"
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+scc = "3.4.9"
+borsh = { version = "1.6.0", features = ["derive"] }
+
+sorted-map = { version = "0.1.0", path = "../sorted_map" }
