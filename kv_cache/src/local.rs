@@ -4,6 +4,7 @@ use scc::HashMap as SccHashMap;
 use sorted_map::SortedMap;
 
 use crate::global::*;
+use crate::metrics::CacheMetrics;
 use crate::types::*;
 
 /// Local cache for blockchain state machines (VM, Wasm, etc.)
@@ -22,6 +23,8 @@ use crate::types::*;
 pub struct CacheLocal<T: DataBase> {
     map_kv: SccHashMap<Vec<u8>, CacheEntry>,
     cache_global: Arc<CacheGlobal<T>>,
+    /// Metrics for local cache operations
+    metrics: CacheMetrics,
 }
 
 impl<T: DataBase> CacheLocal<T> {
@@ -29,7 +32,54 @@ impl<T: DataBase> CacheLocal<T> {
         Self {
             map_kv: SccHashMap::new(),
             cache_global,
+            metrics: CacheMetrics::new(),
         }
+    }
+
+    /// Returns a reference to the local cache metrics.
+    ///
+    /// These metrics track operations on the local cache layer only.
+    /// For global cache metrics, use `cache_global.metrics()`.
+    pub fn metrics(&self) -> &CacheMetrics {
+        &self.metrics
+    }
+
+    /// Deletes a scalar value from the local cache.
+    ///
+    /// Marks the key as deleted (CacheEntry::None) so that subsequent reads return None
+    /// and the deletion is propagated to the global cache on write.
+    pub fn delete(&self, main_key: &[u8]) -> Result<(), CacheError> {
+        self.check_type(main_key, EntryKind::Scalar)?;
+        self.map_kv
+            .upsert_sync(main_key.to_vec(), CacheEntry::None);
+        self.metrics.record_delete();
+        Ok(())
+    }
+
+    /// Deletes a value from a sorted subset within the local cache.
+    pub fn delete_sub_sorted(&self, main_key: &[u8], sub_key: &[u8]) -> Result<(), CacheError> {
+        self.check_type(main_key, EntryKind::Sorted)?;
+
+        if let Some(entry) = self.map_kv.get_sync(main_key) {
+            if let CacheEntry::SubsetSorted(sorted_map) = entry.get() {
+                sorted_map.delete(sub_key);
+            }
+        }
+        self.metrics.record_delete();
+        Ok(())
+    }
+
+    /// Deletes a value from an unsorted subset within the local cache.
+    pub fn delete_sub_unsorted(&self, main_key: &[u8], sub_key: &[u8]) -> Result<(), CacheError> {
+        self.check_type(main_key, EntryKind::Unsorted)?;
+
+        if let Some(entry) = self.map_kv.get_sync(main_key) {
+            if let CacheEntry::SubsetUnsorted(hashmap) = entry.get() {
+                hashmap.remove_sync(sub_key);
+            }
+        }
+        self.metrics.record_delete();
+        Ok(())
     }
 
     /// Sets a scalar value in the local cache.
@@ -38,10 +88,11 @@ impl<T: DataBase> CacheLocal<T> {
     /// Since different entry types (Scalar, SubSorted, SubUnsorted) are encoded with different tags in the actual database.
     /// There is no risk of key space collision for the same `main_key` across different types.
     pub fn set(&self, main_key: &[u8], value: &[u8]) -> Result<(), CacheError> {
-        self.check_type(&main_key, EntryKind::Scalar)?;
+        self.check_type(main_key, EntryKind::Scalar)?;
 
         self.map_kv
             .upsert_sync(main_key.to_vec(), CacheEntry::Scalar(value.to_vec()));
+        self.metrics.record_set();
         Ok(())
     }
 
@@ -67,6 +118,7 @@ impl<T: DataBase> CacheLocal<T> {
         sorted_map.set(sub_key.to_vec(), value.to_vec());
         self.map_kv
             .upsert_sync(main_key.to_vec(), CacheEntry::SubsetSorted(sorted_map));
+        self.metrics.record_set();
 
         Ok(())
     }
@@ -93,6 +145,7 @@ impl<T: DataBase> CacheLocal<T> {
         hashmap.upsert_sync(sub_key.to_vec(), value.to_vec());
         self.map_kv
             .upsert_sync(main_key.to_vec(), CacheEntry::SubsetUnsorted(hashmap));
+        self.metrics.record_set();
 
         Ok(())
     }
@@ -108,6 +161,8 @@ impl<T: DataBase> CacheLocal<T> {
         include_pending_key: bool,
         main_key: &[u8],
     ) -> Result<Option<Vec<u8>>, CacheError> {
+        self.metrics.record_get();
+
         if !include_pending_key {
             return self.cache_global.get(include_pending_key, main_key);
         }
@@ -115,6 +170,7 @@ impl<T: DataBase> CacheLocal<T> {
         // Check local cache first, then fall back to global cache
         let entry_opt = self.map_kv.get_sync(main_key);
         if let Some(entry) = entry_opt {
+            self.metrics.record_hit();
             match entry.get() {
                 CacheEntry::Scalar(val) => return Ok(Some(val.clone())),
                 CacheEntry::None => return Ok(None),
@@ -122,6 +178,8 @@ impl<T: DataBase> CacheLocal<T> {
             }
         }
 
+        // Local cache miss - delegate to global
+        self.metrics.record_miss();
         let value = self.cache_global.get(include_pending_key, main_key)?;
         Ok(value)
     }
@@ -134,6 +192,8 @@ impl<T: DataBase> CacheLocal<T> {
         sub_key: &[u8],
         use_range: bool,
     ) -> Result<Option<Vec<u8>>, CacheError> {
+        self.metrics.record_get();
+
         if !include_pending_key {
             return self
                 .cache_global
@@ -143,6 +203,7 @@ impl<T: DataBase> CacheLocal<T> {
         // Check local cache first, then fall back to global cache
         let entry_opt = self.map_kv.get_sync(main_key);
         if let Some(entry) = entry_opt {
+            self.metrics.record_hit();
             match entry.get() {
                 CacheEntry::SubsetSorted(map) => {
                     let op_entry = map.get(sub_key);
@@ -159,6 +220,8 @@ impl<T: DataBase> CacheLocal<T> {
             }
         }
 
+        // Local cache miss - delegate to global
+        self.metrics.record_miss();
         let value = self
             .cache_global
             .get_sub(include_pending_key, main_key, sub_key, use_range)?;
@@ -180,7 +243,7 @@ impl<T: DataBase> CacheLocal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
         let kv_list_global = self.cache_global.range_begin_with(
             include_pending_key,
             main_key,
@@ -215,6 +278,7 @@ impl<T: DataBase> CacheLocal<T> {
     }
 
     /// Performs a range query between two keys.
+    #[allow(clippy::too_many_arguments)]
     pub fn range_between(
         &self,
         include_pending_key: bool,
@@ -224,7 +288,7 @@ impl<T: DataBase> CacheLocal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
         let kv_list_global = self.cache_global.range_between(
             include_pending_key,
             main_key,
@@ -267,7 +331,7 @@ impl<T: DataBase> CacheLocal<T> {
         key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
         let kv_list_global =
             self.cache_global
                 .range_eq(include_pending_key, main_key, key, is_asc, limit)?;
@@ -305,7 +369,7 @@ impl<T: DataBase> CacheLocal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
         let kv_list_global = self.cache_global.range_ne(
             include_pending_key,
             main_key,
@@ -348,7 +412,7 @@ impl<T: DataBase> CacheLocal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
         let kv_list_global = self.cache_global.range_le(
             include_pending_key,
             main_key,
@@ -391,7 +455,7 @@ impl<T: DataBase> CacheLocal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
         let kv_list_global = self.cache_global.range_lt(
             include_pending_key,
             main_key,
@@ -434,7 +498,7 @@ impl<T: DataBase> CacheLocal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
         let kv_list_global = self.cache_global.range_ge(
             include_pending_key,
             main_key,
@@ -477,7 +541,7 @@ impl<T: DataBase> CacheLocal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
         let kv_list_global = self.cache_global.range_gt(
             include_pending_key,
             main_key,
@@ -522,7 +586,7 @@ impl<T: DataBase> CacheLocal<T> {
 
             match entry.get() {
                 CacheEntry::Scalar(value) => {
-                    self.cache_global.write_scalar(&main_key, &value);
+                    self.cache_global.write_scalar(&main_key, value);
                 }
                 CacheEntry::SubsetUnsorted(hashmap) => {
                     let mut current = hashmap.begin_sync();
@@ -531,7 +595,7 @@ impl<T: DataBase> CacheLocal<T> {
                         let value = entry.get().clone();
 
                         self.cache_global
-                            .write_subset(&main_key, &sub_key, &value, false);
+                            .write_subset(&main_key, &sub_key, &value, false)?;
 
                         current = entry.next_sync();
                     }
@@ -542,7 +606,7 @@ impl<T: DataBase> CacheLocal<T> {
                         let value = entry.value().clone();
 
                         self.cache_global
-                            .write_subset(&main_key, &sub_key, &value, true);
+                            .write_subset(&main_key, &sub_key, &value, true)?;
                     }
                 }
                 // Value None이면 커밋 x

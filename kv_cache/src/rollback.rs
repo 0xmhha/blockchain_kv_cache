@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 
@@ -11,6 +12,7 @@ pub const DEF_PREFIX_SNAPSHOT: &[u8] = b"rollback_snapshot_";
 pub enum RollbackError {
     SnapshotIndexDecodeFail(String),
     SnapshotDecodeFail(String),
+    SerializationFailed(String),
 
     InitGetSnapshotIndexFail(String),
     InitGetSnapshotFail(String),
@@ -31,6 +33,17 @@ pub enum RollbackError {
     RollbackDeleteSnapshotFail(String),
 }
 
+impl fmt::Display for RollbackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RollbackError::SerializationFailed(msg) => write!(f, "Serialization failed: {}", msg),
+            _ => write!(f, "{:?}", self),
+        }
+    }
+}
+
+impl std::error::Error for RollbackError {}
+
 #[derive(Debug, BorshSerialize, BorshDeserialize)]
 pub struct SnapshotIndex {
     /// Sequence array that preserves the commit order of snapshots
@@ -48,8 +61,8 @@ impl SnapshotIndex {
         Ok(snapshot_index)
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        borsh::to_vec(self).unwrap()
+    pub fn to_bytes(&self) -> Result<Vec<u8>, RollbackError> {
+        borsh::to_vec(self).map_err(|e| RollbackError::SerializationFailed(e.to_string()))
     }
 }
 
@@ -76,8 +89,8 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        borsh::to_vec(self).unwrap()
+    pub fn to_bytes(&self) -> Result<Vec<u8>, RollbackError> {
+        borsh::to_vec(self).map_err(|e| RollbackError::SerializationFailed(e.to_string()))
     }
 }
 
@@ -98,6 +111,12 @@ pub struct Rollback {
     snapshot_list: VecDeque<Snapshot>,
     /// Maximum number of snapshots to retain (based on array length)
     max_snapshots: u64,
+}
+
+impl Default for Rollback {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Rollback {
@@ -123,7 +142,7 @@ impl Rollback {
         // Load snapshot index from DB
         let index_bytes = write_action
             .get(DEF_KEY_SNAPSHOT_INDEX)
-            .map_err(|e| RollbackError::InitGetSnapshotIndexFail(e))?;
+            .map_err(RollbackError::InitGetSnapshotIndexFail)?;
 
         let mut snapshot_index = if let Some(bytes) = index_bytes {
             SnapshotIndex::from_bytes(&bytes)?
@@ -143,7 +162,7 @@ impl Rollback {
 
             match write_action
                 .get(&snapshot_key)
-                .map_err(|e| RollbackError::InitGetSnapshotFail(e))?
+                .map_err(RollbackError::InitGetSnapshotFail)?
             {
                 Some(snapshot_bytes) => {
                     loaded_snapshots.push_back(Snapshot::from_bytes(&snapshot_bytes)?);
@@ -175,7 +194,7 @@ impl Rollback {
                     let key_to_delete = self.encode_snapshot_key(removed_snapshot.seq);
                     write_action
                         .delete(&key_to_delete)
-                        .map_err(|e| RollbackError::InitDeleteSnapshotFail(e))?;
+                        .map_err(RollbackError::InitDeleteSnapshotFail)?;
                 }
             }
             valid_sequences.drain(0..excess_count);
@@ -193,8 +212,8 @@ impl Rollback {
         // Save to DB only if changed
         if is_changed {
             write_action
-                .put(DEF_KEY_SNAPSHOT_INDEX, &snapshot_index.to_bytes())
-                .map_err(|e| RollbackError::InitSetSnapshotIndexFail(e))?;
+                .put(DEF_KEY_SNAPSHOT_INDEX, &snapshot_index.to_bytes()?)
+                .map_err(RollbackError::InitSetSnapshotIndexFail)?;
         }
 
         Ok(())
@@ -236,14 +255,14 @@ impl Rollback {
         write_action
             .put(
                 &self.encode_snapshot_key(snapshot.seq),
-                &snapshot.to_bytes(),
+                &snapshot.to_bytes()?,
             )
-            .map_err(|e| RollbackError::CommitSetSnapshotFail(e))?;
+            .map_err(RollbackError::CommitSetSnapshotFail)?;
 
         // Load snapshot index
         let index_bytes = write_action
             .get(DEF_KEY_SNAPSHOT_INDEX)
-            .map_err(|e| RollbackError::CommitGetSnapshotIndexFail(e))?;
+            .map_err(RollbackError::CommitGetSnapshotIndexFail)?;
 
         let mut snapshot_index = if let Some(bytes) = index_bytes {
             SnapshotIndex::from_bytes(&bytes)?
@@ -279,7 +298,7 @@ impl Rollback {
                 let snapshot_key = self.encode_snapshot_key(oldest_sequence);
                 write_action
                     .delete(&snapshot_key)
-                    .map_err(|e| RollbackError::CommitDeleteSnapshotFail(e))?;
+                    .map_err(RollbackError::CommitDeleteSnapshotFail)?;
 
                 // Remove from index
                 snapshot_index.seq_list.remove(0);
@@ -299,8 +318,8 @@ impl Rollback {
 
         // Save updated index
         write_action
-            .put(DEF_KEY_SNAPSHOT_INDEX, &snapshot_index.to_bytes())
-            .map_err(|e| RollbackError::CommitSetSnapshotIndexFail(e))?;
+            .put(DEF_KEY_SNAPSHOT_INDEX, &snapshot_index.to_bytes()?)
+            .map_err(RollbackError::CommitSetSnapshotIndexFail)?;
 
         Ok(())
     }
@@ -323,7 +342,7 @@ impl Rollback {
         // Load snapshot index
         let index_bytes = write_action
             .get(DEF_KEY_SNAPSHOT_INDEX)
-            .map_err(|e| RollbackError::RollbackGetSnapshotIndexFail(e))?;
+            .map_err(RollbackError::RollbackGetSnapshotIndexFail)?;
 
         let mut snapshot_index = if let Some(bytes) = index_bytes {
             SnapshotIndex::from_bytes(&bytes)?
@@ -342,13 +361,13 @@ impl Rollback {
                 for (key, old_value) in removed_snapshot.map_kv.iter() {
                     if let Some(value) = old_value {
                         write_action
-                            .put(&key, &value)
-                            .map_err(|e| RollbackError::RollbackSetKVFail(e))?;
+                            .put(key, value)
+                            .map_err(RollbackError::RollbackSetKVFail)?;
                     } else {
                         // Key was newly created, delete it
                         write_action
-                            .delete(&key)
-                            .map_err(|e| RollbackError::RollbackDeleteKVFail(e))?;
+                            .delete(key)
+                            .map_err(RollbackError::RollbackDeleteKVFail)?;
                     }
                 }
 
@@ -356,7 +375,7 @@ impl Rollback {
                 let snapshot_key = self.encode_snapshot_key(removed_snapshot.seq);
                 write_action
                     .delete(&snapshot_key)
-                    .map_err(|e| RollbackError::RollbackDeleteSnapshotFail(e))?;
+                    .map_err(RollbackError::RollbackDeleteSnapshotFail)?;
 
                 // Remove from index
                 let previous_length = snapshot_index.seq_list.len();
@@ -374,8 +393,8 @@ impl Rollback {
         // Save updated index if changed
         if is_changed {
             write_action
-                .put(DEF_KEY_SNAPSHOT_INDEX, &snapshot_index.to_bytes())
-                .map_err(|e| RollbackError::RollbackSetSnapshotIndexFail(e))?;
+                .put(DEF_KEY_SNAPSHOT_INDEX, &snapshot_index.to_bytes()?)
+                .map_err(RollbackError::RollbackSetSnapshotIndexFail)?;
         }
 
         // Return the latest remaining snapshot (if any)
@@ -386,5 +405,293 @@ impl Rollback {
         let mut prefix = DEF_PREFIX_SNAPSHOT.to_vec();
         prefix.extend_from_slice(&seq.to_be_bytes());
         prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ReadAction, WriteAction};
+    use std::collections::HashMap as StdHashMap;
+
+    /// Mock WriteAction for testing
+    struct MockWriteAction {
+        storage: StdHashMap<Vec<u8>, Vec<u8>>,
+    }
+
+    impl MockWriteAction {
+        fn new() -> Self {
+            Self {
+                storage: StdHashMap::new(),
+            }
+        }
+
+        fn get_value(&self, key: &[u8]) -> Option<Vec<u8>> {
+            self.storage.get(key).cloned()
+        }
+    }
+
+    impl ReadAction for MockWriteAction {
+        fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.storage.get(key).cloned())
+        }
+
+        fn range_begin_with(
+            &mut self,
+            _prefix: &[u8],
+            _start_key: Option<&[u8]>,
+            _next_key: Option<&[u8]>,
+            _is_asc: bool,
+            _limit: Option<usize>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            Ok(vec![])
+        }
+
+        fn range_between(
+            &mut self,
+            _prefix: &[u8],
+            _start_key: Option<&[u8]>,
+            _end_key: Option<&[u8]>,
+            _next_key: Option<&[u8]>,
+            _is_asc: bool,
+            _limit: Option<usize>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            Ok(vec![])
+        }
+
+        fn range_eq(
+            &mut self,
+            _prefix: &[u8],
+            _key: Option<&[u8]>,
+            _is_asc: bool,
+            _limit: Option<usize>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            Ok(vec![])
+        }
+
+        fn range_ne(
+            &mut self,
+            _prefix: &[u8],
+            _comp_target: &[u8],
+            _next_key: Option<&[u8]>,
+            _is_asc: bool,
+            _limit: Option<usize>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            Ok(vec![])
+        }
+
+        fn range_le(
+            &mut self,
+            _prefix: &[u8],
+            _end_key: Option<&[u8]>,
+            _next_key: Option<&[u8]>,
+            _is_asc: bool,
+            _limit: Option<usize>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            Ok(vec![])
+        }
+
+        fn range_lt(
+            &mut self,
+            _prefix: &[u8],
+            _end_key: Option<&[u8]>,
+            _next_key: Option<&[u8]>,
+            _is_asc: bool,
+            _limit: Option<usize>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            Ok(vec![])
+        }
+
+        fn range_ge(
+            &mut self,
+            _prefix: &[u8],
+            _start_key: Option<&[u8]>,
+            _next_key: Option<&[u8]>,
+            _is_asc: bool,
+            _limit: Option<usize>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            Ok(vec![])
+        }
+
+        fn range_gt(
+            &mut self,
+            _prefix: &[u8],
+            _start_key: Option<&[u8]>,
+            _next_key: Option<&[u8]>,
+            _is_asc: bool,
+            _limit: Option<usize>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            Ok(vec![])
+        }
+    }
+
+    impl WriteAction for MockWriteAction {
+        fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), String> {
+            self.storage.insert(key.to_vec(), value.to_vec());
+            Ok(())
+        }
+
+        fn delete(&mut self, key: &[u8]) -> Result<(), String> {
+            self.storage.remove(key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_snapshot_index_serialization() {
+        let index = SnapshotIndex::new(vec![1, 2, 3, 4, 5]);
+        let bytes = index.to_bytes().unwrap();
+        let decoded = SnapshotIndex::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.seq_list, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn test_snapshot_serialization() {
+        let mut map_kv = HashMap::new();
+        map_kv.insert(b"key1".to_vec(), Some(b"value1".to_vec()));
+        map_kv.insert(b"key2".to_vec(), None);
+
+        let snapshot = Snapshot::new(42, map_kv);
+        let bytes = snapshot.to_bytes().unwrap();
+        let decoded = Snapshot::from_bytes(&bytes).unwrap();
+
+        assert_eq!(decoded.seq, 42);
+        assert_eq!(decoded.map_kv.get(&b"key1".to_vec()), Some(&Some(b"value1".to_vec())));
+        assert_eq!(decoded.map_kv.get(&b"key2".to_vec()), Some(&None));
+    }
+
+    #[test]
+    fn test_rollback_default() {
+        let rollback = Rollback::default();
+        assert!(rollback.snapshot_list.is_empty());
+        assert_eq!(rollback.max_snapshots, 0);
+    }
+
+    #[test]
+    fn test_rollback_begin() {
+        let mut rollback = Rollback::new();
+        rollback.begin(1);
+        assert_eq!(rollback.snapshot_list.len(), 1);
+        assert_eq!(rollback.snapshot_list.back().unwrap().seq, 1);
+    }
+
+    #[test]
+    fn test_rollback_save() {
+        let mut rollback = Rollback::new();
+        rollback.begin(1);
+
+        rollback.save(b"key1".to_vec(), Some(b"old_value".to_vec())).unwrap();
+        rollback.save(b"key2".to_vec(), None).unwrap();
+
+        let snapshot = rollback.snapshot_list.back().unwrap();
+        assert_eq!(snapshot.map_kv.len(), 2);
+        assert_eq!(snapshot.map_kv.get(&b"key1".to_vec()), Some(&Some(b"old_value".to_vec())));
+        assert_eq!(snapshot.map_kv.get(&b"key2".to_vec()), Some(&None));
+    }
+
+    #[test]
+    fn test_rollback_save_no_snapshot_error() {
+        let mut rollback = Rollback::new();
+        let result = rollback.save(b"key1".to_vec(), Some(b"value".to_vec()));
+        assert!(matches!(result, Err(RollbackError::SaveSnapshotDataEmpty)));
+    }
+
+    #[test]
+    fn test_rollback_init_empty() {
+        let mut rollback = Rollback::new();
+        let mut mock = MockWriteAction::new();
+
+        rollback.init(&mut mock, 10).unwrap();
+
+        assert!(rollback.snapshot_list.is_empty());
+        assert_eq!(rollback.max_snapshots, 10);
+    }
+
+    #[test]
+    fn test_rollback_commit() {
+        let mut rollback = Rollback::new();
+        let mut mock = MockWriteAction::new();
+
+        rollback.max_snapshots = 10;
+        rollback.begin(1);
+        rollback.save(b"key1".to_vec(), Some(b"old_value".to_vec())).unwrap();
+
+        rollback.commit(&mut mock).unwrap();
+
+        // Verify snapshot was saved to storage
+        let snapshot_key = rollback.encode_snapshot_key(1);
+        assert!(mock.storage.contains_key(&snapshot_key));
+
+        // Verify index was updated
+        assert!(mock.storage.contains_key(DEF_KEY_SNAPSHOT_INDEX));
+    }
+
+    #[test]
+    fn test_rollback_full_cycle() {
+        let mut rollback = Rollback::new();
+        let mut mock = MockWriteAction::new();
+
+        // Set initial data
+        mock.put(b"key1", b"initial_value").unwrap();
+
+        // Initialize rollback with max 5 snapshots
+        rollback.init(&mut mock, 5).unwrap();
+
+        // Block 1: modify key1
+        rollback.begin(1);
+        rollback.save(b"key1".to_vec(), Some(b"initial_value".to_vec())).unwrap();
+        mock.put(b"key1", b"block1_value").unwrap();
+        rollback.commit(&mut mock).unwrap();
+
+        // Block 2: modify key1 again
+        rollback.begin(2);
+        rollback.save(b"key1".to_vec(), Some(b"block1_value".to_vec())).unwrap();
+        mock.put(b"key1", b"block2_value").unwrap();
+        rollback.commit(&mut mock).unwrap();
+
+        assert_eq!(rollback.snapshot_list.len(), 2);
+
+        // Rollback to block 1
+        rollback.rollback(&mut mock, 1).unwrap();
+
+        // Verify key1 was restored to block1_value
+        assert_eq!(mock.get_value(b"key1"), Some(b"block1_value".to_vec()));
+        assert_eq!(rollback.snapshot_list.len(), 1);
+    }
+
+    #[test]
+    fn test_rollback_max_snapshots_enforcement() {
+        let mut rollback = Rollback::new();
+        let mut mock = MockWriteAction::new();
+
+        rollback.init(&mut mock, 2).unwrap();
+
+        // Create 3 snapshots
+        for i in 1..=3 {
+            rollback.begin(i);
+            rollback.save(format!("key{}", i).into_bytes(), Some(format!("value{}", i).into_bytes())).unwrap();
+            rollback.commit(&mut mock).unwrap();
+        }
+
+        // Should only have 2 snapshots (oldest removed)
+        assert_eq!(rollback.snapshot_list.len(), 2);
+        assert_eq!(rollback.snapshot_list.front().unwrap().seq, 2);
+        assert_eq!(rollback.snapshot_list.back().unwrap().seq, 3);
+    }
+
+    #[test]
+    fn test_rollback_error_display() {
+        let err = RollbackError::SerializationFailed("test error".to_string());
+        assert!(err.to_string().contains("Serialization failed"));
+        assert!(err.to_string().contains("test error"));
+    }
+
+    #[test]
+    fn test_encode_snapshot_key() {
+        let rollback = Rollback::new();
+        let key = rollback.encode_snapshot_key(42);
+
+        assert!(key.starts_with(DEF_PREFIX_SNAPSHOT));
+        assert_eq!(key.len(), DEF_PREFIX_SNAPSHOT.len() + 8); // 8 bytes for u64
     }
 }

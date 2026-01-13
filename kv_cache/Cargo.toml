@@ -8,5 +8,9 @@ edition = "2021"
 [dependencies]
 scc = "3.4.9"
 borsh = { version = "1.6.0", features = ["derive"] }
+tracing = "0.1"
 
 sorted-map = { version = "0.1.0", path = "../sorted_map" }
+
+[dev-dependencies]
+tracing-subscriber = "0.3"

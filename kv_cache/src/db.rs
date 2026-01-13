@@ -3,8 +3,13 @@ use std::{collections::HashMap, fmt::Debug, sync::Arc};
 use borsh::{BorshDeserialize, BorshSerialize};
 use scc::HashMap as SccHashMap;
 use sorted_map::SortedMap;
+use tracing::{debug, info, instrument, warn};
 
 use crate::{rollback::Rollback, types::*};
+
+// ============================================================================
+// System Keys
+// ============================================================================
 
 /// System keys for rollback and transaction management
 pub const DEF_KEY_BLOCK_NUM: &[u8] = b"system:block_num";
@@ -12,7 +17,8 @@ pub const DEF_KEY_BLOCK_NUM: &[u8] = b"system:block_num";
 pub const DEF_KEY_TX_ACTIVE: &[u8] = b"system:tx_active";
 pub const DEF_KEY_PROGRAM_LIST: &[u8] = b"system:program_list";
 pub const DEF_KEY_MAP_PROGRAM_META: &[u8] = b"system:program_meta";
-pub const DEF_ADDR_GLOBAL: &[u8; 10] = &[0; 10];
+/// Global database address (all zeros)
+pub const DEF_ADDR_GLOBAL: &[u8; PROGRAM_ADDR_SIZE] = &[0; PROGRAM_ADDR_SIZE];
 
 /// Base database structure that combines a database instance with rollback management.
 ///
@@ -34,7 +40,7 @@ impl<T: DataBase> DbBase<T> {
 
 #[derive(Debug)]
 pub struct ProgramKey {
-    pub addr_program: [u8; 10],
+    pub addr_program: [u8; PROGRAM_ADDR_SIZE],
     pub key: Vec<u8>,
 }
 
@@ -62,7 +68,7 @@ pub struct CacheDB<T: DataBase> {
     /// Global database with rollback management
     db_global: DbBase<T>,
     /// Program-specific databases, keyed by program address
-    db_programs: HashMap<[u8; 10], DbBase<T>>,
+    db_programs: HashMap<[u8; PROGRAM_ADDR_SIZE], DbBase<T>>,
     /// Maximum number of rollback snapshots to retain
     max_snapshots: u64,
 
@@ -94,18 +100,20 @@ impl<T: DataBase> CacheDB<T> {
     /// 1. Loads the current block number
     /// 2. Initializes rollback structures for global and program databases
     /// 3. Checks the `tx_active` flag and rolls back if an incomplete commit is detected
+    #[instrument(skip(self), level = "info")]
     pub fn init(&mut self) -> Result<u64, CacheError> {
+        info!("Initializing CacheDB");
         let db_global = self.db_global.db.clone();
 
         let mut transaction = db_global
             .tx_begin()
-            .map_err(|e| CacheError::DBInitTxBeginFail(e))?;
+            .map_err(CacheError::DBInitTxBeginFail)?;
 
         self.init_sub(&mut transaction)?;
 
         transaction
             .commit()
-            .map_err(|e| CacheError::DBInitTxCommitFail(e))?;
+            .map_err(CacheError::DBInitTxCommitFail)?;
 
         Ok(self.block_num_now)
     }
@@ -116,14 +124,18 @@ impl<T: DataBase> CacheDB<T> {
         // Get block number from database
         let block_num_bytes = transaction
             .get(DEF_KEY_BLOCK_NUM)
-            .map_err(|e| CacheError::DBInitGetBlockNumFail(e))?;
+            .map_err(CacheError::DBInitGetBlockNumFail)?;
 
         if block_num_bytes.is_none() {
             return Ok(());
         }
 
         // Save block number to memory
-        self.block_num_now = u64::from_be_bytes(block_num_bytes.unwrap().try_into().unwrap());
+        let block_bytes = block_num_bytes.unwrap();
+        let block_arr: [u8; BLOCK_NUM_SIZE] = block_bytes
+            .try_into()
+            .map_err(|_| CacheError::InvalidBlockNumber("Invalid block number byte length".into()))?;
+        self.block_num_now = u64::from_be_bytes(block_arr);
         if self.block_num_now == 0 {
             return Ok(());
         }
@@ -132,33 +144,33 @@ impl<T: DataBase> CacheDB<T> {
         self.db_global
             .rollback
             .init(transaction, self.max_snapshots)
-            .map_err(|e| CacheError::DBInitRollbackInitFail(e))?;
+            .map_err(CacheError::DBInitRollbackInitFail)?;
 
         // Load program metadata
         let program_meta_bytes = transaction
             .get(&program_meta_key)
-            .map_err(|e| CacheError::DBInitGetProgramMetaFail(e))?;
+            .map_err(CacheError::DBInitGetProgramMetaFail)?;
 
         // Open program databases and initialize their rollback structures
         if let Some(bytes) = program_meta_bytes {
             let program_meta = TProgramMeta::decode(&bytes)?;
 
             for (addr_program, config) in program_meta.map.iter() {
-                let db_program = T::open(config).map_err(|e| CacheError::DBInitOpenFail(e))?;
+                let db_program = T::open(config).map_err(CacheError::DBInitOpenFail)?;
                 let db = Arc::new(db_program);
                 let mut db_base = DbBase::new(db);
 
                 let mut tx = db_base
                     .db
                     .tx_begin()
-                    .map_err(|e| CacheError::DBInitTxBeginFail(e))?;
+                    .map_err(CacheError::DBInitTxBeginFail)?;
 
                 db_base
                     .rollback
                     .init(&mut tx, self.max_snapshots)
-                    .map_err(|e| CacheError::DBInitRollbackInitFail(e))?;
+                    .map_err(CacheError::DBInitRollbackInitFail)?;
 
-                tx.commit().map_err(|e| CacheError::DBInitTxCommitFail(e))?;
+                tx.commit().map_err(CacheError::DBInitTxCommitFail)?;
 
                 self.db_programs.insert(*addr_program, db_base);
             }
@@ -167,13 +179,16 @@ impl<T: DataBase> CacheDB<T> {
         // Check transaction active flag: if set, indicates incomplete commit
         let tx_active_bytes = transaction
             .get(DEF_KEY_TX_ACTIVE)
-            .map_err(|e| CacheError::DBInitGetTxActiveFail(e))?;
+            .map_err(CacheError::DBInitGetTxActiveFail)?;
         if tx_active_bytes.is_none() || tx_active_bytes.unwrap() == [0] {
             return Ok(());
         }
 
         // Rollback all databases to previous block due to incomplete commit
-        let prev_block_num = self.block_num_now - 1;
+        let prev_block_num = self
+            .block_num_now
+            .checked_sub(1)
+            .ok_or_else(|| CacheError::InvalidBlockNumber("Block number underflow".into()))?;
         self.tx_rollback_sub(prev_block_num)?;
 
         Ok(())
@@ -181,7 +196,7 @@ impl<T: DataBase> CacheDB<T> {
 
     pub fn db_read<'a>(
         &'a mut self,
-        program_addr: &[u8; 10],
+        program_addr: &[u8; PROGRAM_ADDR_SIZE],
     ) -> Result<Option<Box<dyn ReadAction + 'a>>, CacheError> {
         let db_base_opt = self.find_db(program_addr)?;
         if db_base_opt.is_none() {
@@ -193,22 +208,28 @@ impl<T: DataBase> CacheDB<T> {
             .db
             .tx_begin()
             .map(|tx| Some(Box::new(tx) as Box<dyn ReadAction + 'a>))
-            .map_err(|e| CacheError::DBReadTxBeginFail(e))
+            .map_err(CacheError::DBReadTxBeginFail)
     }
 
     /// Begins a new transaction for the next block.
     ///
     /// Increments the block number and prepares the transaction cache.
     /// The `tx_active` flag in the database is set during commit, not here.
+    #[instrument(skip(self), level = "debug")]
     pub fn tx_begin(&mut self) -> Result<(), CacheError> {
         if self.is_tx_active {
+            warn!("Transaction already active");
             return Err(CacheError::DBTxBeginTxAlreadyActive);
         }
 
-        self.block_num_now += 1;
+        self.block_num_now = self
+            .block_num_now
+            .checked_add(1)
+            .ok_or_else(|| CacheError::InvalidBlockNumber("Block number overflow".into()))?;
         self.map_tx_kv.clear_sync();
 
         self.is_tx_active = true;
+        debug!(block_num = self.block_num_now, "Transaction started");
 
         Ok(())
     }
@@ -235,7 +256,7 @@ impl<T: DataBase> CacheDB<T> {
     ) -> Result<(), CacheError> {
         if self.map_tx_kv.get_sync(&main_key).is_none() {
             // Check if the program exists (do not read value)
-            let program_key = TDBKey::program_decode(&main_key);
+            let program_key = TDBKey::program_decode(&main_key)?;
             // Check if the program exists: find_db is enough. (Avoid read transaction overhead)
             if self.find_db(&program_key.addr_program)?.is_none() {
                 return Err(CacheError::DBTxSetSubNotFoundDB(format!(
@@ -285,12 +306,15 @@ impl<T: DataBase> CacheDB<T> {
     /// 3. Sets `tx_active` flag to 0 after successful completion
     ///
     /// If the program terminates between steps 1 and 3, the `tx_active` flag will remain 1, and the next initialization will detect and roll back all databases to the previous block state.
-    pub fn tx_commit(&mut self) -> Result<HashMap<[u8; 10], Vec<(Vec<u8>, Vec<u8>)>>, CacheError> {
+    #[instrument(skip(self), level = "info")]
+    pub fn tx_commit(&mut self) -> Result<ProgramMap, CacheError> {
         if !self.is_tx_active {
+            warn!("No active transaction to commit");
             return Err(CacheError::DBTxCommitTxNotActive);
         }
+        info!(block_num = self.block_num_now, "Committing transaction");
 
-        let mut program_map: HashMap<[u8; 10], Vec<(Vec<u8>, Vec<u8>)>> = HashMap::new();
+        let mut program_map: ProgramMap = HashMap::new();
         let block_num = self.block_num_now;
         let program_list_key = TDBKey::program_list_encode(block_num);
 
@@ -300,7 +324,7 @@ impl<T: DataBase> CacheDB<T> {
             while let Some(entry) = current {
                 let key = entry.key().clone();
                 let cache_entry = entry.get().clone();
-                let program_key = TDBKey::program_decode(&key);
+                let program_key = TDBKey::program_decode(&key)?;
 
                 let kv_list = program_map.entry(program_key.addr_program).or_default();
                 match cache_entry {
@@ -346,29 +370,30 @@ impl<T: DataBase> CacheDB<T> {
         }
 
         // Phase 1: Set transaction active flag and update global metadata
-        let program_addr_list: Vec<[u8; 10]> = program_map.keys().copied().collect();
-        let program_addr_list_bytes: Vec<u8> = borsh::to_vec(&program_addr_list).unwrap();
+        let program_addr_list: Vec<[u8; PROGRAM_ADDR_SIZE]> = program_map.keys().copied().collect();
+        let program_addr_list_bytes: Vec<u8> = borsh::to_vec(&program_addr_list)
+            .map_err(|e| CacheError::SerializationFailed(e.to_string()))?;
 
         let mut tx = self
             .db_global
             .db
             .tx_begin()
-            .map_err(|e| CacheError::DBCommitTxBeginFail(e))?;
+            .map_err(CacheError::DBCommitTxBeginFail)?;
 
         // Set transaction active flag
         tx.put(DEF_KEY_TX_ACTIVE, &[1])
-            .map_err(|e| CacheError::DBCommitTxActiveSetActiveFail(e))?;
+            .map_err(CacheError::DBCommitTxActiveSetActiveFail)?;
 
         // Update block number
         tx.put(DEF_KEY_BLOCK_NUM, &self.block_num_now.to_be_bytes())
-            .map_err(|e| CacheError::DBCommitBlockNumSetFail(e))?;
+            .map_err(CacheError::DBCommitBlockNumSetFail)?;
 
         // Store list of program addresses modified in this block
         tx.put(&program_list_key, &program_addr_list_bytes)
-            .map_err(|e| CacheError::DBCommitKVSetFail(e))?;
+            .map_err(CacheError::DBCommitKVSetFail)?;
 
         tx.commit()
-            .map_err(|e| CacheError::DBCommitTxCommitFail(e))?;
+            .map_err(CacheError::DBCommitTxCommitFail)?;
 
         // Phase 2: Commit changes to each program database with rollback tracking
         for (addr_program, kv_list) in program_map.iter_mut() {
@@ -377,31 +402,31 @@ impl<T: DataBase> CacheDB<T> {
             let mut tx = db_base
                 .db
                 .tx_begin()
-                .map_err(|e| CacheError::DBCommitTxBeginFail(e))?;
+                .map_err(CacheError::DBCommitTxBeginFail)?;
 
             // Begin rollback snapshot for this block
             db_base.rollback.begin(block_num);
             for (key, value) in kv_list {
                 // Save old value for rollback before updating
-                let old_value = tx.get(key).map_err(|e| CacheError::DBCommitKVGetFail(e))?;
+                let old_value = tx.get(key).map_err(CacheError::DBCommitKVGetFail)?;
 
                 db_base
                     .rollback
                     .save(key.clone(), old_value)
-                    .map_err(|e| CacheError::DBCommitRollbackSaveFail(e))?;
+                    .map_err(CacheError::DBCommitRollbackSaveFail)?;
 
                 tx.put(key, value)
-                    .map_err(|e| CacheError::DBCommitKVSetFail(e))?;
+                    .map_err(CacheError::DBCommitKVSetFail)?;
             }
 
             // Commit rollback snapshot
             db_base
                 .rollback
                 .commit(&mut tx)
-                .map_err(|e| CacheError::DBCommitRollbackCommitFail(e))?;
+                .map_err(CacheError::DBCommitRollbackCommitFail)?;
 
             tx.commit()
-                .map_err(|e| CacheError::DBCommitTxCommitFail(e))?;
+                .map_err(CacheError::DBCommitTxCommitFail)?;
         }
 
         // Phase 3: Clear transaction active flag after all commits succeed
@@ -409,14 +434,14 @@ impl<T: DataBase> CacheDB<T> {
             .db_global
             .db
             .tx_begin()
-            .map_err(|e| CacheError::DBCommitTxBeginFail(e))?;
+            .map_err(CacheError::DBCommitTxBeginFail)?;
 
         // Clear transaction active flag (indicates successful completion)
         tx.put(DEF_KEY_TX_ACTIVE, &[0])
-            .map_err(|e| CacheError::DBCommitTxActiveSetInactiveFail(e))?;
+            .map_err(CacheError::DBCommitTxActiveSetInactiveFail)?;
 
         tx.commit()
-            .map_err(|e| CacheError::DBCommitTxCommitFail(e))?;
+            .map_err(CacheError::DBCommitTxCommitFail)?;
 
         self.is_tx_active = false;
         self.map_tx_kv.clear_sync();
@@ -516,12 +541,12 @@ impl<T: DataBase> CacheDB<T> {
             let mut tx = db_base
                 .db
                 .tx_begin()
-                .map_err(|e| CacheError::DBTxRollbackTxBeginFail(e))?;
+                .map_err(CacheError::DBTxRollbackTxBeginFail)?;
 
             let snapshot_opt = db_base
                 .rollback
                 .rollback(&mut tx, target_block_num)
-                .map_err(|e| CacheError::DBTxRollbackRestoreRollbackFail(e))?;
+                .map_err(CacheError::DBTxRollbackRestoreRollbackFail)?;
 
             if let Some(snapshot) = snapshot_opt {
                 for (db_key, db_val_opt) in snapshot.map_kv.iter() {
@@ -543,8 +568,11 @@ impl<T: DataBase> CacheDB<T> {
                             }
                         }
                         DEF_KEY_TAG_SUBSET_SORTED => {
-                            let sub_key = sub_key_opt.unwrap();
-                            let val = db_val_opt.clone().unwrap();
+                            let sub_key = sub_key_opt
+                                .ok_or(CacheError::DBTxRollbackMissingSubKey)?;
+                            let val = db_val_opt
+                                .clone()
+                                .ok_or(CacheError::DBTxRollbackMissingValue)?;
 
                             if cache_rollback_map.get_sync(&main_key).is_none() {
                                 let sorted_map = SortedMap::new();
@@ -568,8 +596,11 @@ impl<T: DataBase> CacheDB<T> {
                             }
                         }
                         DEF_KEY_TAG_SUBSET_UNSORTED => {
-                            let sub_key = sub_key_opt.unwrap();
-                            let val = db_val_opt.clone().unwrap();
+                            let sub_key = sub_key_opt
+                                .ok_or(CacheError::DBTxRollbackMissingSubKey)?;
+                            let val = db_val_opt
+                                .clone()
+                                .ok_or(CacheError::DBTxRollbackMissingValue)?;
 
                             if cache_rollback_map.get_sync(&main_key).is_none() {
                                 let hashmap = SccHashMap::new();
@@ -599,7 +630,7 @@ impl<T: DataBase> CacheDB<T> {
             }
 
             tx.commit()
-                .map_err(|e| CacheError::DBTxRollbackTxCommitFail(e))?;
+                .map_err(CacheError::DBTxRollbackTxCommitFail)?;
         }
 
         // Update global metadata after rollback
@@ -607,23 +638,23 @@ impl<T: DataBase> CacheDB<T> {
             .db_global
             .db
             .tx_begin()
-            .map_err(|e| CacheError::DBTxRollbackTxBeginFail(e))?;
+            .map_err(CacheError::DBTxRollbackTxBeginFail)?;
 
         // Update block number to target
         tx.put(DEF_KEY_BLOCK_NUM, &target_block_num.to_be_bytes())
-            .map_err(|e| CacheError::DBTxRollbackBlockNumSetFail(e))?;
+            .map_err(CacheError::DBTxRollbackBlockNumSetFail)?;
 
         // Clear transaction active flag
         tx.put(DEF_KEY_TX_ACTIVE, &[0])
-            .map_err(|e| CacheError::DBTxRollbackTxActiveSetInactiveFail(e))?;
+            .map_err(CacheError::DBTxRollbackTxActiveSetInactiveFail)?;
 
         // Delete program list for rolled-back blocks
         let program_list_key = TDBKey::program_list_encode(target_block_num);
         tx.delete(&program_list_key)
-            .map_err(|e| CacheError::DBTxRollbackKVDeleteFail(e))?;
+            .map_err(CacheError::DBTxRollbackKVDeleteFail)?;
 
         tx.commit()
-            .map_err(|e| CacheError::DBTxRollbackTxCommitFail(e))?;
+            .map_err(CacheError::DBTxRollbackTxCommitFail)?;
 
         // Reset transaction state
         self.is_tx_active = false;
@@ -632,7 +663,7 @@ impl<T: DataBase> CacheDB<T> {
         Ok(cache_rollback_map)
     }
 
-    fn find_db(&mut self, addr_program: &[u8; 10]) -> Result<Option<&mut DbBase<T>>, CacheError> {
+    fn find_db(&mut self, addr_program: &[u8; PROGRAM_ADDR_SIZE]) -> Result<Option<&mut DbBase<T>>, CacheError> {
         if addr_program == DEF_ADDR_GLOBAL {
             return Ok(Some(&mut self.db_global));
         }
@@ -644,7 +675,7 @@ impl<T: DataBase> CacheDB<T> {
         Ok(self.db_programs.get_mut(addr_program))
     }
 
-    fn is_db_opened(&mut self, addr_program: &[u8; 10]) -> Result<bool, CacheError> {
+    fn is_db_opened(&mut self, addr_program: &[u8; PROGRAM_ADDR_SIZE]) -> Result<bool, CacheError> {
         if self.db_programs.contains_key(addr_program) {
             return Ok(true);
         }
@@ -654,7 +685,7 @@ impl<T: DataBase> CacheDB<T> {
                 .db_global
                 .db
                 .tx_begin()
-                .map_err(|e| CacheError::DBFindDBTxBeginFail(e))?;
+                .map_err(CacheError::DBFindDBTxBeginFail)?;
 
             Self::find_db_sub(&mut action, addr_program)?
         };
@@ -663,7 +694,7 @@ impl<T: DataBase> CacheDB<T> {
             return Ok(false);
         };
 
-        let db = T::open(&db_config).map_err(|e| CacheError::DBFindDBOpenFail(e))?;
+        let db = T::open(&db_config).map_err(CacheError::DBFindDBOpenFail)?;
         let db_base = DbBase::new(Arc::new(db));
         self.db_programs.insert(*addr_program, db_base);
 
@@ -672,13 +703,13 @@ impl<T: DataBase> CacheDB<T> {
 
     fn find_db_sub<Action: Transaction>(
         action: &mut Action,
-        addr_program: &[u8; 10],
+        addr_program: &[u8; PROGRAM_ADDR_SIZE],
     ) -> Result<Option<Vec<u8>>, CacheError> {
         let program_meta_key = TDBKey::program_meta_encode();
 
         let program_meta_opt = action
             .get(&program_meta_key)
-            .map_err(|e| CacheError::DBFindDBKVGetFail(e))?;
+            .map_err(CacheError::DBFindDBKVGetFail)?;
 
         let Some(meta_bytes) = program_meta_opt else {
             return Ok(None);
@@ -689,7 +720,7 @@ impl<T: DataBase> CacheDB<T> {
         Ok(program_meta.get(addr_program)) // Option<Vec<u8>>
     }
 
-    fn get_program_list(&mut self, target_block_num: u64) -> Result<Vec<[u8; 10]>, CacheError> {
+    fn get_program_list(&mut self, target_block_num: u64) -> Result<Vec<[u8; PROGRAM_ADDR_SIZE]>, CacheError> {
         // Get list of programs to rollback
         let program_list_key = TDBKey::program_list_encode(target_block_num);
         let program_list_opt = {
@@ -697,18 +728,18 @@ impl<T: DataBase> CacheDB<T> {
                 .db_global
                 .db
                 .tx_begin()
-                .map_err(|e| CacheError::DBTxRollbackTxBeginFail(e))?;
+                .map_err(CacheError::DBTxRollbackTxBeginFail)?;
 
             tx.get(&program_list_key)
-                .map_err(|e| CacheError::DBTxRollbackKVGetFail(e))?
+                .map_err(CacheError::DBTxRollbackKVGetFail)?
         };
 
         if program_list_opt.is_none() {
             return Ok(Vec::new());
         }
 
-        let program_addr_list: Vec<[u8; 10]> =
-            borsh::from_slice(&program_list_opt.unwrap()).unwrap();
+        let program_addr_list: Vec<[u8; PROGRAM_ADDR_SIZE]> = borsh::from_slice(&program_list_opt.unwrap())
+            .map_err(|e| CacheError::DeserializationFailed(e.to_string()))?;
 
         Ok(program_addr_list)
     }
@@ -745,23 +776,23 @@ impl TDBKey {
     /// Decodes a database key.
     ///
     /// Returns: (tag, main_key, sub_key?)
-    pub fn db_decode(key: &[u8]) -> Result<(u8, Vec<u8>, Option<Vec<u8>>), CacheError> {
-        if key.len() < 5 {
+    pub fn db_decode(key: &[u8]) -> Result<DecodedKey, CacheError> {
+        if key.len() < DB_KEY_HEADER_SIZE {
             return Err(CacheError::DBKeyDecodeInvalidLength);
         }
 
         let tag = key[0];
-        let mut len_bytes = [0u8; 4];
-        len_bytes.copy_from_slice(&key[1..5]);
+        let mut len_bytes = [0u8; DB_KEY_LEN_SIZE];
+        len_bytes.copy_from_slice(&key[DB_KEY_TAG_SIZE..DB_KEY_HEADER_SIZE]);
         let main_len = u32::from_be_bytes(len_bytes) as usize;
 
-        if key.len() < 5 + main_len {
+        if key.len() < DB_KEY_HEADER_SIZE + main_len {
             return Err(CacheError::DBKeyDecodeInvalidLength);
         }
 
-        let main_key = key[5..5 + main_len].to_vec();
-        let sub_key = if key.len() > 5 + main_len {
-            Some(key[5 + main_len..].to_vec())
+        let main_key = key[DB_KEY_HEADER_SIZE..DB_KEY_HEADER_SIZE + main_len].to_vec();
+        let sub_key = if key.len() > DB_KEY_HEADER_SIZE + main_len {
+            Some(key[DB_KEY_HEADER_SIZE + main_len..].to_vec())
         } else {
             None
         };
@@ -769,17 +800,28 @@ impl TDBKey {
         Ok((tag, main_key, sub_key))
     }
 
-    pub fn program_encode(program_addr: &[u8; 10], key: &[u8]) -> Vec<u8> {
+    pub fn program_encode(program_addr: &[u8; PROGRAM_ADDR_SIZE], key: &[u8]) -> Vec<u8> {
         let mut encoded_key = Vec::new();
         encoded_key.extend_from_slice(program_addr);
         encoded_key.extend_from_slice(key);
         encoded_key
     }
 
-    pub fn program_decode(program_addr_key: &[u8]) -> ProgramKey {
-        let addr_program = program_addr_key[0..10].try_into().unwrap();
-        let key = program_addr_key[10..].to_vec();
-        ProgramKey { addr_program, key }
+    pub fn program_decode(program_addr_key: &[u8]) -> Result<ProgramKey, CacheError> {
+        if program_addr_key.len() < PROGRAM_ADDR_SIZE {
+            return Err(CacheError::InvalidKeyLength {
+                expected: PROGRAM_ADDR_SIZE,
+                actual: program_addr_key.len(),
+            });
+        }
+        let addr_program: [u8; PROGRAM_ADDR_SIZE] = program_addr_key[0..PROGRAM_ADDR_SIZE]
+            .try_into()
+            .map_err(|_| CacheError::InvalidKeyLength {
+                expected: PROGRAM_ADDR_SIZE,
+                actual: program_addr_key.len(),
+            })?;
+        let key = program_addr_key[PROGRAM_ADDR_SIZE..].to_vec();
+        Ok(ProgramKey { addr_program, key })
     }
 
     pub fn program_list_encode(block_num: u64) -> Vec<u8> {
@@ -801,7 +843,13 @@ impl TDBKey {
 #[derive(BorshSerialize, BorshDeserialize)]
 pub struct TProgramMeta {
     /// Map from program address (10 bytes) to database configuration
-    pub map: HashMap<[u8; 10], Vec<u8>>,
+    pub map: HashMap<[u8; PROGRAM_ADDR_SIZE], Vec<u8>>,
+}
+
+impl Default for TProgramMeta {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TProgramMeta {
@@ -811,15 +859,15 @@ impl TProgramMeta {
         }
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        borsh::to_vec(&self).unwrap()
+    pub fn encode(&self) -> Result<Vec<u8>, CacheError> {
+        borsh::to_vec(&self).map_err(|e| CacheError::SerializationFailed(e.to_string()))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, CacheError> {
         borsh::from_slice(bytes).map_err(|e| CacheError::ProgramMetaDecodeFail(e.to_string()))
     }
 
-    pub fn add(&mut self, program_addr: [u8; 10], config: Vec<u8>) -> bool {
+    pub fn add(&mut self, program_addr: [u8; PROGRAM_ADDR_SIZE], config: Vec<u8>) -> bool {
         // Check for duplicates
         if self.map.contains_key(&program_addr) {
             return false;
@@ -829,7 +877,7 @@ impl TProgramMeta {
         true
     }
 
-    pub fn get(&self, program_addr: &[u8; 10]) -> Option<Vec<u8>> {
+    pub fn get(&self, program_addr: &[u8; PROGRAM_ADDR_SIZE]) -> Option<Vec<u8>> {
         self.map.get(program_addr).cloned()
     }
 }

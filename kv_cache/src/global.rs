@@ -2,9 +2,15 @@ use std::sync::{Arc, Mutex};
 
 use scc::HashMap as SccHashMap;
 use sorted_map::SortedMap;
+use tracing::{info, instrument, warn};
 
 use crate::db::*;
+use crate::lru::LruTracker;
+use crate::metrics::CacheMetrics;
 use crate::types::*;
+
+/// Default LRU cache capacity (number of entries)
+const DEFAULT_LRU_CAPACITY: usize = 10000;
 
 /// Global cache that aggregates local caches and manages key-value data from the database.
 ///
@@ -26,15 +32,87 @@ pub struct CacheGlobal<T: DataBase> {
     map_kv: SccHashMap<Vec<u8>, CacheEntry>,
     map_pending_kv: SccHashMap<Vec<u8>, CacheEntry>,
     cache_db: Arc<Mutex<CacheDB<T>>>,
+    metrics: CacheMetrics,
+    lru: LruTracker,
 }
 
 impl<T: DataBase> CacheGlobal<T> {
+    /// Creates a new CacheGlobal with default LRU capacity.
     pub fn new(cache_db: Arc<Mutex<CacheDB<T>>>) -> Self {
+        Self::new_with_capacity(cache_db, DEFAULT_LRU_CAPACITY)
+    }
+
+    /// Creates a new CacheGlobal with specified LRU cache capacity.
+    ///
+    /// The capacity determines how many entries are tracked by the LRU eviction policy.
+    /// When the cache exceeds this capacity, `evict_lru()` can be called to remove
+    /// least recently used entries.
+    pub fn new_with_capacity(cache_db: Arc<Mutex<CacheDB<T>>>, lru_capacity: usize) -> Self {
         Self {
             map_kv: SccHashMap::new(),
             map_pending_kv: SccHashMap::new(),
             cache_db,
+            metrics: CacheMetrics::new(),
+            lru: LruTracker::new(lru_capacity),
         }
+    }
+
+    /// Returns a reference to the cache metrics
+    pub fn metrics(&self) -> &CacheMetrics {
+        &self.metrics
+    }
+
+    /// Returns a reference to the LRU tracker
+    pub fn lru(&self) -> &LruTracker {
+        &self.lru
+    }
+
+    /// Checks if the cache needs eviction based on LRU capacity.
+    pub fn needs_eviction(&self) -> bool {
+        self.lru.needs_eviction()
+    }
+
+    /// Returns the number of entries currently tracked by LRU.
+    pub fn lru_tracked_count(&self) -> usize {
+        self.lru.len()
+    }
+
+    /// Evicts least recently used entries to bring cache under capacity.
+    ///
+    /// Returns the number of entries evicted.
+    pub fn evict_lru(&self) -> usize {
+        let keys_to_evict = self.lru.get_keys_to_evict();
+        let evicted_count = keys_to_evict.len();
+
+        for key in keys_to_evict {
+            self.map_kv.remove_sync(&key);
+            self.lru.remove(&key);
+        }
+
+        if evicted_count > 0 {
+            info!(evicted_count, "Evicted LRU cache entries");
+        }
+
+        evicted_count
+    }
+
+    /// Evicts a specific number of least recently used entries.
+    ///
+    /// Returns the actual number of entries evicted.
+    pub fn evict_lru_count(&self, count: usize) -> usize {
+        let candidates = self.lru.get_eviction_candidates(count);
+        let evicted_count = candidates.len();
+
+        for key in candidates {
+            self.map_kv.remove_sync(&key);
+            self.lru.remove(&key);
+        }
+
+        if evicted_count > 0 {
+            info!(evicted_count, "Evicted LRU cache entries");
+        }
+
+        evicted_count
     }
 
     /// Gets a value from a subset (sorted or unsorted) within the cache.
@@ -50,36 +128,56 @@ impl<T: DataBase> CacheGlobal<T> {
         sub_key: &[u8],
         is_sorted: bool,
     ) -> Result<Option<Vec<u8>>, CacheError> {
+        self.metrics.record_get();
+
         if include_pending_key {
             if let Some(entry) = self.map_pending_kv.get_sync(main_key) {
                 match entry.get().clone() {
                     CacheEntry::SubsetUnsorted(hashmap) => {
+                        self.metrics.record_hit();
                         return Ok(hashmap.get_sync(sub_key).map(|e| e.get().clone()));
                     }
                     CacheEntry::SubsetSorted(sorted_map) => {
+                        self.metrics.record_hit();
                         return Ok(sorted_map.get(sub_key).map(|e| e.value().clone()));
                     }
-                    CacheEntry::None => return Ok(None),
+                    CacheEntry::None => {
+                        self.metrics.record_hit();
+                        return Ok(None);
+                    }
                     _ => return Err(CacheError::GlobalGetSubInvalidType),
                 }
             }
         }
 
         if let Some(entry) = self.map_kv.get_sync(main_key) {
+            // Record LRU access for memory cache hit
+            self.lru.record_access(main_key);
             match entry.get().clone() {
                 CacheEntry::SubsetUnsorted(hashmap) => {
+                    self.metrics.record_hit();
                     return Ok(hashmap.get_sync(sub_key).map(|e| e.get().clone()));
                 }
                 CacheEntry::SubsetSorted(sorted_map) => {
+                    self.metrics.record_hit();
                     return Ok(sorted_map.get(sub_key).map(|e| e.value().clone()));
                 }
-                CacheEntry::None => return Ok(None),
+                CacheEntry::None => {
+                    self.metrics.record_hit();
+                    return Ok(None);
+                }
                 _ => return Err(CacheError::GlobalGetSubInvalidType),
             }
         }
 
-        let program_key = TDBKey::program_decode(main_key);
-        let mut db_lock = self.cache_db.lock().unwrap();
+        // Cache miss - need to go to DB
+        self.metrics.record_miss();
+
+        let program_key = TDBKey::program_decode(main_key)?;
+        let mut db_lock = self
+            .cache_db
+            .lock()
+            .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
         let db_opt = db_lock.db_read(&program_key.addr_program)?;
         if db_opt.is_none() {
             return Ok(None);
@@ -92,7 +190,7 @@ impl<T: DataBase> CacheGlobal<T> {
             TDBKey::db_encode(DEF_KEY_TAG_SUBSET_UNSORTED, &program_key.key, Some(sub_key))
         };
 
-        let value_opt = db.get(&db_key).map_err(|e| CacheError::GlobalGetFail(e))?;
+        let value_opt = db.get(&db_key).map_err(CacheError::GlobalGetFail)?;
 
         match value_opt {
             Some(value) => {
@@ -142,6 +240,8 @@ impl<T: DataBase> CacheGlobal<T> {
                         );
                     }
                 }
+                // Record LRU access for newly cached value
+                self.lru.record_access(main_key);
                 Ok(Some(value))
             }
             None => Ok(None),
@@ -154,27 +254,49 @@ impl<T: DataBase> CacheGlobal<T> {
         include_pending_key: bool,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, CacheError> {
+        self.metrics.record_get();
+
         if include_pending_key {
             if let Some(entry) = self.map_pending_kv.get_sync(key) {
                 match entry.get() {
-                    CacheEntry::Scalar(val) => return Ok(Some(val.clone())),
-                    CacheEntry::None => return Ok(None),
+                    CacheEntry::Scalar(val) => {
+                        self.metrics.record_hit();
+                        return Ok(Some(val.clone()));
+                    }
+                    CacheEntry::None => {
+                        self.metrics.record_hit();
+                        return Ok(None);
+                    }
                     _ => return Err(CacheError::GlobalGetInvalidType),
                 }
             }
         }
 
         if let Some(entry) = self.map_kv.get_sync(key) {
+            // Record LRU access for memory cache hit
+            self.lru.record_access(key);
             match entry.get() {
-                CacheEntry::Scalar(value) => return Ok(Some(value.clone())),
-                CacheEntry::None => return Ok(None),
+                CacheEntry::Scalar(value) => {
+                    self.metrics.record_hit();
+                    return Ok(Some(value.clone()));
+                }
+                CacheEntry::None => {
+                    self.metrics.record_hit();
+                    return Ok(None);
+                }
                 _ => return Err(CacheError::GlobalGetInvalidType),
             }
         }
 
+        // Cache miss - need to go to DB
+        self.metrics.record_miss();
+
         // DB fallback: must use db_encode
-        let program_key = TDBKey::program_decode(key);
-        let mut db_lock = self.cache_db.lock().unwrap();
+        let program_key = TDBKey::program_decode(key)?;
+        let mut db_lock = self
+            .cache_db
+            .lock()
+            .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
         let db_opt = db_lock.db_read(&program_key.addr_program)?;
         if db_opt.is_none() {
             return Ok(None);
@@ -182,13 +304,15 @@ impl<T: DataBase> CacheGlobal<T> {
 
         let mut db = db_opt.unwrap();
         let db_key = TDBKey::db_encode(DEF_KEY_TAG_SCALAR, &program_key.key, None);
-        let value_opt = db.get(&db_key).map_err(|e| CacheError::GlobalGetFail(e))?;
+        let value_opt = db.get(&db_key).map_err(CacheError::GlobalGetFail)?;
 
         // Cache in global memory (including negative cache for None values)
         match &value_opt {
             Some(value) => {
                 self.map_kv
                     .upsert_sync(key.to_vec(), CacheEntry::Scalar(value.clone()));
+                // Record LRU access for newly cached value
+                self.lru.record_access(key);
             }
             None => {
                 self.map_kv.upsert_sync(key.to_vec(), CacheEntry::None);
@@ -210,11 +334,15 @@ impl<T: DataBase> CacheGlobal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
+        self.metrics.record_range();
         let kv_list_db = {
-            let mut db_lock = self.cache_db.lock().unwrap();
+            let mut db_lock = self
+                .cache_db
+                .lock()
+                .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
 
-            let program_key = TDBKey::program_decode(main_key);
+            let program_key = TDBKey::program_decode(main_key)?;
             let db_opt = db_lock.db_read(&program_key.addr_program)?;
             if db_opt.is_none() {
                 return Ok(vec![]);
@@ -224,7 +352,7 @@ impl<T: DataBase> CacheGlobal<T> {
 
             let mut db = db_opt.unwrap();
             db.range_begin_with(&db_key, start_key, next_key, is_asc, limit)
-                .map_err(|e| CacheError::GlobalRangeBeginWithFail(e))?
+                .map_err(CacheError::GlobalRangeBeginWithFail)?
         };
 
         if !include_pending_key {
@@ -252,6 +380,7 @@ impl<T: DataBase> CacheGlobal<T> {
     }
 
     /// Performs a range query between two keys.
+    #[allow(clippy::too_many_arguments)]
     pub fn range_between(
         &self,
         include_pending_key: bool,
@@ -261,11 +390,15 @@ impl<T: DataBase> CacheGlobal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
+        self.metrics.record_range();
         let kv_list_db = {
-            let mut db_lock = self.cache_db.lock().unwrap();
+            let mut db_lock = self
+                .cache_db
+                .lock()
+                .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
 
-            let program_key = TDBKey::program_decode(main_key);
+            let program_key = TDBKey::program_decode(main_key)?;
             let db_opt = db_lock.db_read(&program_key.addr_program)?;
             if db_opt.is_none() {
                 return Ok(vec![]);
@@ -275,7 +408,7 @@ impl<T: DataBase> CacheGlobal<T> {
 
             let mut db = db_opt.unwrap();
             db.range_between(&db_key, start_key, end_key, next_key, is_asc, limit)
-                .map_err(|e| CacheError::GlobalRangeBetweenFail(e))?
+                .map_err(CacheError::GlobalRangeBetweenFail)?
         };
 
         if !include_pending_key {
@@ -307,11 +440,15 @@ impl<T: DataBase> CacheGlobal<T> {
         key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
+        self.metrics.record_range();
         let kv_list_db = {
-            let mut db_lock = self.cache_db.lock().unwrap();
+            let mut db_lock = self
+                .cache_db
+                .lock()
+                .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
 
-            let program_key = TDBKey::program_decode(main_key);
+            let program_key = TDBKey::program_decode(main_key)?;
             let db_opt = db_lock.db_read(&program_key.addr_program)?;
             if db_opt.is_none() {
                 return Ok(vec![]);
@@ -321,7 +458,7 @@ impl<T: DataBase> CacheGlobal<T> {
 
             let mut db = db_opt.unwrap();
             db.range_eq(&db_key, key, is_asc, limit)
-                .map_err(|e| CacheError::GlobalRangeEqFail(e))?
+                .map_err(CacheError::GlobalRangeEqFail)?
         };
 
         if !include_pending_key {
@@ -354,11 +491,15 @@ impl<T: DataBase> CacheGlobal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
+        self.metrics.record_range();
         let kv_list_db = {
-            let mut db_lock = self.cache_db.lock().unwrap();
+            let mut db_lock = self
+                .cache_db
+                .lock()
+                .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
 
-            let program_key = TDBKey::program_decode(main_key);
+            let program_key = TDBKey::program_decode(main_key)?;
             let db_opt = db_lock.db_read(&program_key.addr_program)?;
             if db_opt.is_none() {
                 return Ok(vec![]);
@@ -368,7 +509,7 @@ impl<T: DataBase> CacheGlobal<T> {
 
             let mut db = db_opt.unwrap();
             db.range_ne(&db_key, comp_target, next_key, is_asc, limit)
-                .map_err(|e| CacheError::GlobalRangeNeFail(e))?
+                .map_err(CacheError::GlobalRangeNeFail)?
         };
 
         if !include_pending_key {
@@ -401,11 +542,15 @@ impl<T: DataBase> CacheGlobal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
+        self.metrics.record_range();
         let kv_list_db = {
-            let mut db_lock = self.cache_db.lock().unwrap();
+            let mut db_lock = self
+                .cache_db
+                .lock()
+                .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
 
-            let program_key = TDBKey::program_decode(main_key);
+            let program_key = TDBKey::program_decode(main_key)?;
             let db_opt = db_lock.db_read(&program_key.addr_program)?;
             if db_opt.is_none() {
                 return Ok(vec![]);
@@ -415,7 +560,7 @@ impl<T: DataBase> CacheGlobal<T> {
 
             let mut db = db_opt.unwrap();
             db.range_le(&db_key, end_key, next_key, is_asc, limit)
-                .map_err(|e| CacheError::GlobalRangeLeFail(e))?
+                .map_err(CacheError::GlobalRangeLeFail)?
         };
 
         if !include_pending_key {
@@ -448,11 +593,15 @@ impl<T: DataBase> CacheGlobal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
+        self.metrics.record_range();
         let kv_list_db = {
-            let mut db_lock = self.cache_db.lock().unwrap();
+            let mut db_lock = self
+                .cache_db
+                .lock()
+                .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
 
-            let program_key = TDBKey::program_decode(main_key);
+            let program_key = TDBKey::program_decode(main_key)?;
             let db_opt = db_lock.db_read(&program_key.addr_program)?;
             if db_opt.is_none() {
                 return Ok(vec![]);
@@ -462,7 +611,7 @@ impl<T: DataBase> CacheGlobal<T> {
 
             let mut db = db_opt.unwrap();
             db.range_lt(&db_key, end_key, next_key, is_asc, limit)
-                .map_err(|e| CacheError::GlobalRangeLtFail(e))?
+                .map_err(CacheError::GlobalRangeLtFail)?
         };
 
         if !include_pending_key {
@@ -495,11 +644,15 @@ impl<T: DataBase> CacheGlobal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
+        self.metrics.record_range();
         let kv_list_db = {
-            let mut db_lock = self.cache_db.lock().unwrap();
+            let mut db_lock = self
+                .cache_db
+                .lock()
+                .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
 
-            let program_key = TDBKey::program_decode(main_key);
+            let program_key = TDBKey::program_decode(main_key)?;
             let db_opt = db_lock.db_read(&program_key.addr_program)?;
             if db_opt.is_none() {
                 return Ok(vec![]);
@@ -509,7 +662,7 @@ impl<T: DataBase> CacheGlobal<T> {
 
             let mut db = db_opt.unwrap();
             db.range_ge(&db_key, start_key, next_key, is_asc, limit)
-                .map_err(|e| CacheError::GlobalRangeGeFail(e))?
+                .map_err(CacheError::GlobalRangeGeFail)?
         };
 
         if !include_pending_key {
@@ -542,11 +695,15 @@ impl<T: DataBase> CacheGlobal<T> {
         next_key: Option<&[u8]>,
         is_asc: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CacheError> {
+    ) -> Result<KeyValuePairs, CacheError> {
+        self.metrics.record_range();
         let kv_list_db = {
-            let mut db_lock = self.cache_db.lock().unwrap();
+            let mut db_lock = self
+                .cache_db
+                .lock()
+                .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
 
-            let program_key = TDBKey::program_decode(main_key);
+            let program_key = TDBKey::program_decode(main_key)?;
             let db_opt = db_lock.db_read(&program_key.addr_program)?;
             if db_opt.is_none() {
                 return Ok(vec![]);
@@ -556,7 +713,7 @@ impl<T: DataBase> CacheGlobal<T> {
 
             let mut db = db_opt.unwrap();
             db.range_gt(&db_key, start_key, next_key, is_asc, limit)
-                .map_err(|e| CacheError::GlobalRangeGtFail(e))?
+                .map_err(CacheError::GlobalRangeGtFail)?
         };
 
         if !include_pending_key {
@@ -591,8 +748,43 @@ impl<T: DataBase> CacheGlobal<T> {
     ///
     /// Called by local caches to store key-value changes that will be committed when the block is finalized.
     pub(crate) fn write_scalar(&self, key: &[u8], value: &[u8]) {
+        self.metrics.record_set();
         self.map_pending_kv
             .upsert_sync(key.to_vec(), CacheEntry::Scalar(value.to_vec()));
+    }
+
+    /// Marks a scalar key as deleted in the pending cache.
+    ///
+    /// Called by local caches to mark a key for deletion when the block is finalized.
+    pub(crate) fn delete_scalar(&self, key: &[u8]) {
+        self.metrics.record_delete();
+        self.map_pending_kv
+            .upsert_sync(key.to_vec(), CacheEntry::None);
+    }
+
+    /// Deletes a value from a subset in the pending cache.
+    ///
+    /// Note: This only removes from the local pending cache. The actual database
+    /// deletion happens during commit when the entry is processed.
+    pub(crate) fn delete_subset(
+        &self,
+        main_key: &[u8],
+        sub_key: &[u8],
+        is_sorted: bool,
+    ) -> Result<(), CacheError> {
+        self.metrics.record_delete();
+        if let Some(entry) = self.map_pending_kv.get_sync(main_key) {
+            match entry.get() {
+                CacheEntry::SubsetSorted(sorted_map) if is_sorted => {
+                    sorted_map.delete(sub_key);
+                }
+                CacheEntry::SubsetUnsorted(hashmap) if !is_sorted => {
+                    hashmap.remove_sync(sub_key);
+                }
+                _ => return Err(CacheError::GlobalWriteSubsetTypeMismatch),
+            }
+        }
+        Ok(())
     }
 
     /// Writes a subset value to the pending cache.
@@ -604,9 +796,26 @@ impl<T: DataBase> CacheGlobal<T> {
         sub_key: &[u8],
         value: &[u8],
         is_sorted: bool,
-    ) {
-        let entry_opt = self.map_pending_kv.get_sync(main_key);
-        if entry_opt.is_none() {
+    ) -> Result<(), CacheError> {
+        self.metrics.record_set();
+        if let Some(entry) = self.map_pending_kv.get_sync(main_key) {
+            let cache_entry = entry.get().clone();
+
+            match is_sorted {
+                true => match cache_entry {
+                    CacheEntry::SubsetSorted(sorted_map) => {
+                        sorted_map.set(sub_key.to_vec(), value.to_vec());
+                    }
+                    _ => return Err(CacheError::GlobalWriteSubsetTypeMismatch),
+                },
+                false => match cache_entry {
+                    CacheEntry::SubsetUnsorted(hashmap) => {
+                        hashmap.upsert_sync(sub_key.to_vec(), value.to_vec());
+                    }
+                    _ => return Err(CacheError::GlobalWriteSubsetTypeMismatch),
+                },
+            }
+        } else {
             match is_sorted {
                 true => {
                     let sorted_map = SortedMap::new();
@@ -625,25 +834,8 @@ impl<T: DataBase> CacheGlobal<T> {
                     );
                 }
             }
-        } else {
-            let entry = entry_opt.unwrap();
-            let cache_entry = entry.get().clone();
-
-            match is_sorted {
-                true => match cache_entry {
-                    CacheEntry::SubsetSorted(sorted_map) => {
-                        sorted_map.set(sub_key.to_vec(), value.to_vec());
-                    }
-                    _ => return,
-                },
-                false => match cache_entry {
-                    CacheEntry::SubsetUnsorted(hashmap) => {
-                        hashmap.upsert_sync(sub_key.to_vec(), value.to_vec());
-                    }
-                    _ => return,
-                },
-            }
         }
+        Ok(())
     }
 
     /// Commits all pending changes to the database and updates the memory cache.
@@ -653,9 +845,14 @@ impl<T: DataBase> CacheGlobal<T> {
     /// 1. Writes all pending changes to the database
     /// 2. Updates the memory cache with committed values
     /// 3. Clears the pending cache
+    #[instrument(skip(self), level = "info")]
     pub fn tx_commit(&self) -> Result<(), CacheError> {
+        info!("Committing global cache to database");
         {
-            let mut cache_db_lock = self.cache_db.lock().unwrap();
+            let mut cache_db_lock = self
+                .cache_db
+                .lock()
+                .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
             cache_db_lock.tx_begin()?;
 
             let mut current = self.map_pending_kv.begin_sync();
@@ -701,6 +898,8 @@ impl<T: DataBase> CacheGlobal<T> {
                 CacheEntry::Scalar(value) => {
                     self.map_kv
                         .upsert_sync(main_key.clone(), CacheEntry::Scalar(value.clone()));
+                    // Record LRU access for newly committed value
+                    self.lru.record_access(&main_key);
                 }
                 CacheEntry::SubsetUnsorted(hashmap) => {
                     let mut current = hashmap.begin_sync();
@@ -708,53 +907,53 @@ impl<T: DataBase> CacheGlobal<T> {
                         let sub_key = entry.key().clone();
                         let value = entry.get().clone();
 
-                        if self.map_kv.get_sync(&main_key).is_none() {
-                            let hashmap = SccHashMap::new();
-                            hashmap.upsert_sync(sub_key, value);
-
-                            self.map_kv.upsert_sync(
-                                main_key.clone(),
-                                CacheEntry::SubsetUnsorted(Arc::new(hashmap)),
-                            );
-                        } else {
-                            let entry = self.map_kv.get_sync(&main_key).unwrap();
-
-                            match entry.get() {
-                                CacheEntry::SubsetUnsorted(hashmap) => {
-                                    hashmap.upsert_sync(sub_key, value);
+                        if let Some(existing_entry) = self.map_kv.get_sync(&main_key) {
+                            match existing_entry.get() {
+                                CacheEntry::SubsetUnsorted(existing_hashmap) => {
+                                    existing_hashmap.upsert_sync(sub_key, value);
                                 }
                                 _ => return Err(CacheError::GlobalTxCommitInvalidTypeSubUnsorted),
                             }
+                        } else {
+                            let new_hashmap = SccHashMap::new();
+                            new_hashmap.upsert_sync(sub_key, value);
+
+                            self.map_kv.upsert_sync(
+                                main_key.clone(),
+                                CacheEntry::SubsetUnsorted(Arc::new(new_hashmap)),
+                            );
                         }
                         current = entry.next_sync();
                     }
+                    // Record LRU access for committed subset
+                    self.lru.record_access(&main_key);
                 }
                 CacheEntry::SubsetSorted(sorted_map) => {
                     for entry in sorted_map.iter() {
                         let sub_key = entry.key().clone();
                         let value = entry.value().clone();
 
-                        if self.map_kv.get_sync(&main_key).is_none() {
-                            let sorted_map = SortedMap::new();
-                            sorted_map.set(sub_key, value);
-
-                            self.map_kv.upsert_sync(
-                                main_key.clone(),
-                                CacheEntry::SubsetSorted(Arc::new(sorted_map)),
-                            );
-                        } else {
-                            let entry = self.map_kv.get_sync(&main_key).unwrap();
-
-                            match entry.get() {
-                                CacheEntry::SubsetSorted(sorted_map) => {
-                                    sorted_map.set(sub_key, value);
+                        if let Some(existing_entry) = self.map_kv.get_sync(&main_key) {
+                            match existing_entry.get() {
+                                CacheEntry::SubsetSorted(existing_sorted_map) => {
+                                    existing_sorted_map.set(sub_key, value);
                                 }
                                 _ => {
                                     return Err(CacheError::GlobalTxCommitInvalidTypeSubSorted);
                                 }
                             }
+                        } else {
+                            let new_sorted_map = SortedMap::new();
+                            new_sorted_map.set(sub_key, value);
+
+                            self.map_kv.upsert_sync(
+                                main_key.clone(),
+                                CacheEntry::SubsetSorted(Arc::new(new_sorted_map)),
+                            );
                         }
                     }
+                    // Record LRU access for committed sorted subset
+                    self.lru.record_access(&main_key);
                 }
                 CacheEntry::None => {
                     self.map_kv.upsert_sync(main_key, CacheEntry::None);
@@ -765,6 +964,7 @@ impl<T: DataBase> CacheGlobal<T> {
         }
 
         self.map_pending_kv.clear_sync();
+        self.metrics.record_commit();
         Ok(())
     }
 
@@ -775,9 +975,14 @@ impl<T: DataBase> CacheGlobal<T> {
     /// 1. Rolls back the database to the specified block number
     /// 2. Clears the pending cache
     /// 3. Updates the memory cache with the rolled-back state
+    #[instrument(skip(self), level = "info")]
     pub fn tx_rollback(&self, target_block_num: u64) -> Result<(), CacheError> {
+        info!(target_block_num, "Rolling back to block");
         let map_program_kv = {
-            let mut db_lock = self.cache_db.lock().unwrap();
+            let mut db_lock = self
+                .cache_db
+                .lock()
+                .map_err(|e| CacheError::MutexPoisoned(e.to_string()))?;
             db_lock.tx_rollback(target_block_num)?
         };
         self.map_pending_kv.clear_sync();
@@ -786,10 +991,15 @@ impl<T: DataBase> CacheGlobal<T> {
         while let Some(entry) = current {
             let key = entry.key().clone();
             let value = entry.get().clone();
-            self.map_kv.upsert_sync(key.clone(), value);
+            self.map_kv.upsert_sync(key.clone(), value.clone());
+            // Record LRU access for restored value
+            if !matches!(value, CacheEntry::None) {
+                self.lru.record_access(&key);
+            }
             current = entry.next_sync();
         }
 
+        self.metrics.record_rollback();
         Ok(())
     }
 

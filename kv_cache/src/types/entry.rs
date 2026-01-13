@@ -52,3 +52,61 @@ impl CacheEntry {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cache_entry_kind_scalar() {
+        let entry = CacheEntry::Scalar(vec![1, 2, 3]);
+        assert_eq!(entry.kind(), EntryKind::Scalar);
+    }
+
+    #[test]
+    fn test_cache_entry_kind_unsorted() {
+        let map = Arc::new(SccHashMap::new());
+        let entry = CacheEntry::SubsetUnsorted(map);
+        assert_eq!(entry.kind(), EntryKind::Unsorted);
+    }
+
+    #[test]
+    fn test_cache_entry_kind_sorted() {
+        let map = Arc::new(SortedMap::new());
+        let entry = CacheEntry::SubsetSorted(map);
+        assert_eq!(entry.kind(), EntryKind::Sorted);
+    }
+
+    #[test]
+    fn test_cache_entry_kind_none() {
+        let entry = CacheEntry::None;
+        assert_eq!(entry.kind(), EntryKind::None);
+    }
+
+    #[test]
+    fn test_entry_kind_equality() {
+        assert_eq!(EntryKind::Scalar, EntryKind::Scalar);
+        assert_ne!(EntryKind::Scalar, EntryKind::Unsorted);
+        assert_ne!(EntryKind::Sorted, EntryKind::Unsorted);
+        assert_ne!(EntryKind::None, EntryKind::Scalar);
+    }
+
+    #[test]
+    fn test_cache_entry_clone() {
+        let entry = CacheEntry::Scalar(vec![1, 2, 3]);
+        let cloned = entry.clone();
+
+        match cloned {
+            CacheEntry::Scalar(data) => assert_eq!(data, vec![1, 2, 3]),
+            _ => panic!("Expected Scalar variant"),
+        }
+    }
+
+    #[test]
+    fn test_key_tag_constants() {
+        // Ensure tags are distinct
+        assert_ne!(DEF_KEY_TAG_SCALAR, DEF_KEY_TAG_SUBSET_UNSORTED);
+        assert_ne!(DEF_KEY_TAG_SCALAR, DEF_KEY_TAG_SUBSET_SORTED);
+        assert_ne!(DEF_KEY_TAG_SUBSET_UNSORTED, DEF_KEY_TAG_SUBSET_SORTED);
+    }
+}

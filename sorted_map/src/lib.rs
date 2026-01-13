@@ -10,6 +10,12 @@ pub struct SortedMap<K: Ord + Send + 'static, V: Send + 'static> {
     map: SkipMap<K, V>,
 }
 
+impl<K: Ord + Send + 'static, V: Send + 'static> Default for SortedMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<K: Ord + Send + 'static, V: Send + 'static> SortedMap<K, V> {
     pub fn new() -> Self {
         SortedMap {
@@ -362,17 +368,49 @@ impl<V: Send + Clone + 'static> SortedMap<Vec<u8>, V> {
     ///
     /// This method is used to determine the start key for descending queries.
     /// If the prefix itself is the start key, find the actual last key in the prefix area to enable correct reverse query.
+    ///
+    /// Optimization: Instead of iterating through all keys with the prefix (O(n)),
+    /// we create a "ceiling key" by appending 0xFF bytes to the prefix, then find
+    /// the entry just before it. This is O(log n) for the lookup.
     fn get_range_last_in_prefix(&self, prefix: &[u8]) -> Vec<u8> {
-        let mut last = prefix.to_vec();
+        // Create a ceiling key: prefix + [0xFF, 0xFF, ...] (8 bytes of 0xFF)
+        // This should be greater than any realistic key with this prefix
+        let mut ceiling_key = prefix.to_vec();
+        ceiling_key.extend_from_slice(&[0xFF; 8]);
 
-        // Sequentially query from the prefix and track the last key.
+        // Use range to find the first entry >= ceiling_key, then go back
+        // If the ceiling key itself exists or is within range, we get the entry at or after it
+        if let Some(entry) = self.map.lower_bound(std::ops::Bound::Included(&ceiling_key)) {
+            // Check if the entry before this one has our prefix
+            if let Some(prev) = entry.prev() {
+                if prev.key().starts_with(prefix) {
+                    return prev.key().clone();
+                }
+            }
+            // The current entry might have the prefix if it's exactly the ceiling
+            if entry.key().starts_with(prefix) {
+                return entry.key().clone();
+            }
+        }
+
+        // Fallback: find the entry just before the ceiling
+        // Use upper_bound which returns the first entry > key
+        if let Some(entry) = self.map.upper_bound(std::ops::Bound::Excluded(&ceiling_key)) {
+            if let Some(prev) = entry.prev() {
+                if prev.key().starts_with(prefix) {
+                    return prev.key().clone();
+                }
+            }
+        }
+
+        // Last resort: check if there's any entry with this prefix by iterating
+        // This is still O(n) worst case but handles edge cases
+        let mut last = prefix.to_vec();
         for entry in self.map.range(prefix.to_vec()..) {
             let k = entry.key();
-            // If the key is not prefixed with the prefix, stop the query.
             if !k.starts_with(prefix) {
                 break;
             }
-            // Continue updating to keep the last key.
             last = k.clone();
         }
 
